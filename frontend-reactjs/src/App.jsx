@@ -8,6 +8,7 @@ import {
 import { WELCOME_TITLE, WELCOME_TEXT, SHORTCUTS, TILE_EDITING_HINTS, TILE_COLOR_LEGEND } from './shortcuts.js';
 import { recordingPath, integrationRequest, returnToStreamlit } from './integration.js';
 import { serializeTextGrid as serializePraatTextGrid } from './serializeTextGrid.js';
+import AddTrialDialog from './AddTrialDialog.jsx';
 
 const INTEGRATED = import.meta.env.VITE_LYSN_INTEGRATED === '1';
 const RECORDING_ID = new URLSearchParams(window.location.search).get('recording');
@@ -1224,6 +1225,7 @@ export default function App() {
   const [customTiers, setCustomTiers]     = useState([]);     // { id, name, visible, items }
   const [wordsVisible, setWordsVisible]   = useState(true);
   const [phonesVisible, setPhonesVisible] = useState(true);
+  const [trialsVisible, setTrialsVisible] = useState(true);
   const [showTierManager, setShowTierManager] = useState(false);
   const [selectedTierIds, setSelectedTierIds] = useState(new Set()); // tier border highlight; also drives re-render on tile (de)selection
   const [showExportPopover, setShowExportPopover] = useState(false);
@@ -1243,6 +1245,10 @@ export default function App() {
   const [integrationManifest, setIntegrationManifest] = useState(null);
   const [integrationError, setIntegrationError] = useState(null);
   const [returnNotice, setReturnNotice] = useState(null);
+  const [addTrialWindow, setAddTrialWindow] = useState(null);
+  const [addTrialBusy, setAddTrialBusy] = useState(false);
+  const [addTrialError, setAddTrialError] = useState(null);
+  const [trialNotice, setTrialNotice] = useState(null);
   const mfaQueueRef = useRef([]);
   const mfaProcessingRef = useRef(false);
   const wordsTierNameRef = useRef('words');
@@ -1254,6 +1260,7 @@ export default function App() {
   const specPanelRef   = useRef(null);
   const wrdTierRef     = useRef(null);
   const phnTierRef     = useRef(null);
+  const trialTierRef   = useRef(null);
   const panelsDivRef   = useRef(null);
   const tiersDivRef    = useRef(null);
 
@@ -1296,6 +1303,7 @@ export default function App() {
   const focusedPanelRef  = useRef('waveform');
   const wordsRef         = useRef([]);
   const phonesRef        = useRef([]);
+  const trialsRef        = useRef([]);
   const customTiersRef   = useRef([]);
   const tgFileNameRef    = useRef('annotation');
   const publicWavFileRef = useRef(null); // filename of the wav in public/ (e.g. "audio.wav")
@@ -1322,6 +1330,7 @@ export default function App() {
   const rulerCanvasRef   = useRef(null);
   const wordsCanvasRef   = useRef(null);
   const phonesCanvasRef  = useRef(null);
+  const trialsCanvasRef  = useRef(null);
   const minimapCanvasRef = useRef(null);
   const scrollbarCanvasRef = useRef(null);
   const overlayCanvasRef = useRef(null);
@@ -1947,6 +1956,7 @@ export default function App() {
     drawWave(); drawSpec(); drawRuler();
     drawTier(wordsCanvasRef.current, wordsRef.current, true);
     drawTier(phonesCanvasRef.current, phonesRef.current, false);
+    drawTier(trialsCanvasRef.current, trialsRef.current, false);
     for (const tier of customTiersRef.current) {
       const cv = customCanvasRefs.current[tier.id];
       if (cv) drawTier(cv, tier.items, false);
@@ -2555,6 +2565,7 @@ export default function App() {
   // ── Save TextGrid to public/ (dev server only) ───────────────────────
   const saveTextGrid = useCallback(async () => {
     if (saveInFlightRef.current) return;
+    if (integrationRevisionRef.current?.resolution?.verified) return;
     const filename = tgFileNameRef.current + '.TextGrid';
     const content  = serializeTextGrid(
       durationRef.current, wordsRef.current, phonesRef.current, customTiersRef.current,
@@ -2622,6 +2633,63 @@ export default function App() {
     if (skipSaveConfirmRef.current) { saveTextGrid(); return; }
     setShowSaveConfirm(true);
   }, [saveTextGrid]);
+
+  const openAddTrial = () => {
+    if (saveInFlightRef.current) return;
+    if (isDirty) { setIntegrationError('Save or discard your unsaved annotations before adding a trial.'); return; }
+    if (!Array.isArray(integrationManifest?.available_trials)) {
+      setIntegrationError('This Lysn tab is connected to an older backend. Click Open trial selection in Lysn again in Annotations, then use the newly generated Continue in Lysn link.');
+      return;
+    }
+    if (integrationManifest.can_add_trial === false || !integrationManifest.available_trials.length) {
+      setIntegrationError(integrationManifest.add_trial_unavailable_reason || 'No trial metadata is available. Upload the results CSV and reopen this editor from Annotations.');
+      return;
+    }
+    const selection = selectionRef.current;
+    if (!selection || selection.t1 - selection.t0 < .1 - 1e-9) {
+      setIntegrationError('Drag across the waveform to select the full spoken response (at least 0.100 seconds), then choose Add trial from selection.');
+      return;
+    }
+    setIntegrationError(null);
+    setAddTrialError(null);
+    setTrialNotice(null);
+    setAddTrialWindow({ ...selection });
+  };
+
+  const addTrialFromSelection = async (trialId, start, end) => {
+    if (saveInFlightRef.current) return;
+    const revision = integrationRevisionRef.current;
+    saveInFlightRef.current = true;
+    setAddTrialBusy(true);
+    setAddTrialError(null);
+    stopPlay();
+    try {
+      const saved = await integrationRequest(recordingPath(RECORDING_ID, 'trials'), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ generation: revision.generation, revision: revision.revision,
+          trial_id: trialId, start, end }),
+      });
+      integrationRevisionRef.current = saved;
+      setIntegrationManifest(saved);
+      loadTextGrid(saved.textgrid_content);
+      selectionRef.current = { t0: start, t1: end };
+      playheadRef.current = start;
+      viewRef.current = { t0: Math.max(0, start - .5), t1: Math.min(durationRef.current, end + .5) };
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      setIsDirty(false);
+      setIntegrationError(null);
+      setTrialNotice({ label: saved.available_trials.find(t => t.id === trialId)?.label || trialId, start, end });
+      setAddTrialWindow(null);
+      updateTimeDisplay();
+      redraw();
+    } catch (e) {
+      setAddTrialError(e.message);
+    } finally {
+      saveInFlightRef.current = false;
+      setAddTrialBusy(false);
+    }
+  };
 
   // ── Load a wav + optional textgrid from public/ by filename ──────────
   const loadPublicPair = useCallback(async (wavName, tgName) => {
@@ -2718,11 +2786,13 @@ export default function App() {
           const base = recordingPath(RECORDING_ID);
           const query = new URLSearchParams({ revision: manifest.revision, generation: manifest.generation });
           const [audio, textgrid] = await Promise.all([
-            fetch(`${base}/audio`), fetch(`${base}/textgrid?${query}`),
+            fetch(`${base}/audio`, { cache: 'no-store' }).catch(error => { throw new Error(`Could not load recording audio: ${error.message}`); }),
+            fetch(`${base}/textgrid?${query}`, { cache: 'no-store' }).catch(error => { throw new Error(`Could not load recording annotations: ${error.message}`); }),
           ]);
           if (!audio.ok || !textgrid.ok) throw new Error('Recording changed while loading. Reload lysn.');
           const content = await textgrid.text();
-          await loadAudio(new File([await audio.blob()], manifest.source_name, { type: 'audio/wav' }));
+          const audioBlob = await audio.blob().catch(error => { throw new Error(`Recording audio download failed: ${error.message}`); });
+          await loadAudio(new File([audioBlob], manifest.source_name, { type: 'audio/wav' }));
           loadTextGrid(content);
           if (manifest.focus) {
             selectionRef.current = { t0: manifest.focus.start, t1: manifest.focus.end };
@@ -2780,6 +2850,11 @@ export default function App() {
   useEffect(() => { redraw(); }, [redraw]);
 
   useEffect(() => {
+    trialsRef.current = assignRows(withIds(integrationManifest?.trials || []));
+    redraw();
+  }, [integrationManifest, trialsVisible, wordsVisible, phonesVisible, redraw]);
+
+  useEffect(() => {
     const el = document.getElementById('root');
     if (!el) return;
     let raf = null;
@@ -2804,6 +2879,7 @@ export default function App() {
   // Keyboard shortcuts
   useEffect(() => {
     const handler = (e) => {
+      if (addTrialWindow) return;
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
       const DUR = durationRef.current;
       if (e.code === 'Space') {
@@ -2932,7 +3008,7 @@ export default function App() {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [stopPlay, startPlay, redraw, popUndo, pushUndo, commitTierItems, clearSelection, requestSave, adjustYZoom, adjustFontScale, calcSpecForView, getAllTiers, syncSelectionState, toggleEditMode]);
+  }, [stopPlay, startPlay, redraw, popUndo, pushUndo, commitTierItems, clearSelection, requestSave, adjustYZoom, adjustFontScale, calcSpecForView, getAllTiers, syncSelectionState, toggleEditMode, addTrialWindow]);
 
   // ── Zoom ──────────────────────────────────────────────────────────────
 
@@ -3870,6 +3946,12 @@ export default function App() {
 
   // ── Custom tier canvas interactions ──────────────────────────────────
   useEffect(() => {
+    // Trial boxes show saved selections; boundary edits use the trial selection tier.
+    const cleanup = addInteraction(trialsCanvasRef.current, true, 'tiles');
+    return cleanup;
+  }, [addInteraction]);
+
+  useEffect(() => {
     const cleanups = [];
     for (const tier of customTiersRef.current) {
       const cv = customCanvasRefs.current[tier.id];
@@ -4368,6 +4450,11 @@ export default function App() {
       )}
 
       {/* Save-overwrite confirmation — shown on Ctrl/Cmd+S unless the user opted out */}
+      {addTrialWindow && <AddTrialDialog window={addTrialWindow} trials={integrationManifest.available_trials || []}
+        duration={durationRef.current} busy={addTrialBusy} error={addTrialError}
+        onClose={() => { stopPlay(); setAddTrialWindow(null); }}
+        onListen={(start, end) => { stopPlay(); selectionRef.current = { t0: start, t1: end }; startPlay(start); }}
+        onSubmit={addTrialFromSelection} />}
       {showSaveConfirm && (
         <SaveConfirmModal
           filename={tgFileNameRef.current + '.TextGrid'}
@@ -4470,16 +4557,24 @@ export default function App() {
             )}
             {INTEGRATED && integrationManifest && (
               <>
-                <button className="btn" onClick={saveTextGrid} disabled={saveState === 'saving'}>Save annotations</button>
+                <button className="btn" onClick={saveTextGrid} disabled={saveState === 'saving' || integrationManifest.resolution?.verified}>{integrationManifest.resolution?.verified ? 'Trial verified' : integrationManifest.resolution ? 'Verify trial with MFA' : 'Save annotations'}</button>
+                <button className="btn btn-export" onClick={openAddTrial}
+                  disabled={addTrialBusy || saveState === 'saving' || isDirty}
+                  title={isDirty ? 'Save or discard unsaved annotations first.' : 'Select audio in the waveform, then choose a supplied trial.'}>Add trial from selection</button>
                 <button className="btn" onClick={() => setReturnNotice(returnToStreamlit())}>Return to Streamlit</button>
                 <span title={integrationManifest.auto_apply ? 'Saved trial annotations update Streamlit automatically.' : 'Use Apply lysn annotations in Streamlit after saving.'}>Revision {integrationManifest.revision}{integrationManifest.auto_apply ? ' · Saves sync to Streamlit' : ''}</span>
               </>
             )}
             {integrationError && <span role="alert" title={integrationError}>{integrationError}</span>}
+            {integrationManifest?.resolution && (
+              <span role="status">{integrationManifest.resolution.verified
+                ? `Trial ${integrationManifest.resolution.trial_number} verified and saved. Return to Streamlit to review the updated results.`
+                : `Trial ${integrationManifest.resolution.trial_number}: listen, unlock editing, and adjust the transcript interval boundaries. Verification runs MFA and saves to Streamlit only on success.`}</span>
+            )}
             {returnNotice && <span role="status">{returnNotice}</span>}
             {saveState && (
               <span className={`save-indicator save-indicator--${saveState}`}>
-                {saveState === 'saving' ? '⟳ Saving and aligning wording changes…' : saveState === 'saved' ? '✓ Saved' : '✕ Save failed'}
+                {saveState === 'saving' ? (integrationManifest?.resolution ? '⟳ Verifying trial with MFA…' : '⟳ Saving and aligning wording changes…') : saveState === 'saved' ? '✓ Saved' : '✕ Save failed'}
               </span>
             )}
             {showShortcutsPopover && (
@@ -4713,6 +4808,17 @@ export default function App() {
         </div>
       </div>
 
+      {trialNotice && <div className="trial-created-notice" role="status">
+        <div><strong>{trialNotice.label} saved</strong><span>Words and phones aligned with MFA. Recalculate measurements in Streamlit when ready.</span></div>
+        <button className="btn" onClick={() => {
+          stopPlay();
+          selectionRef.current = { t0: trialNotice.start, t1: trialNotice.end };
+          playheadRef.current = trialNotice.start;
+          viewRef.current = { t0: Math.max(0, trialNotice.start - .5), t1: Math.min(durationRef.current, trialNotice.end + .5) };
+          updateTimeDisplay(); redraw();
+        }}>View saved trial</button>
+      </div>}
+
       <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' }}>
       <div className="timeline" ref={timelineRef} style={{ flex: 1, minWidth: 0 }}>
         <canvas className="playhead-overlay" ref={overlayCanvasRef} />
@@ -4840,6 +4946,7 @@ export default function App() {
             {[
               { id: 'words', label: 'WRD', visible: wordsVisible, toggle: v => setWordsVisible(v) },
               { id: 'phones', label: 'PHN', visible: phonesVisible, toggle: v => setPhonesVisible(v) },
+              ...(INTEGRATED ? [{ id: 'trials', label: 'TRL', visible: trialsVisible, toggle: v => setTrialsVisible(v) }] : []),
               ...customTiers.map(t => ({
                 id: t.id,
                 label: customTierLabel(t.name),
@@ -4938,9 +5045,37 @@ export default function App() {
             </div>
             <canvas ref={phonesCanvasRef} />
           </div>
+          {INTEGRATED && (
+            <>
+              <div
+                className="tier-divider"
+                {...makeDragDivider(
+                  (el) => el.parentElement,
+                  (ev) => {
+                    const above = phnTierRef.current;
+                    const below = trialTierRef.current;
+                    if (!above || !below) return;
+                    const a = above.getBoundingClientRect();
+                    const total = a.height + below.getBoundingClientRect().height;
+                    if (total < 1) return;
+                    const fraction = Math.max(0.1, Math.min(0.9, (ev.clientY - a.top) / total));
+                    above.style.flex = String(fraction);
+                    below.style.flex = String(1 - fraction);
+                  }
+                )}
+              />
+              <div className="tier" ref={trialTierRef} style={trialsVisible ? {} : { display: 'none' }}>
+                <div className="tier-gutter">
+                  <span className="gutter-label">TRL</span>
+                  <span className="gutter-subtitle">Trials</span>
+                </div>
+                <canvas ref={trialsCanvasRef} aria-label="Trial intervals" />
+              </div>
+            </>
+          )}
           {customTiers.map((tier, idx) => {
             // The tier immediately above this divider
-            const aboveRef = idx === 0 ? phnTierRef : { current: customTierDivRefs.current[customTiers[idx - 1].id] };
+            const aboveRef = idx === 0 ? (INTEGRATED ? trialTierRef : phnTierRef) : { current: customTierDivRefs.current[customTiers[idx - 1].id] };
             const belowId = tier.id;
             return (
               <React.Fragment key={tier.id}>
